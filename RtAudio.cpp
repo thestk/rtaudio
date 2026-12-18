@@ -2648,7 +2648,7 @@ struct JackHandle {
   jack_client_t *client;
   jack_port_t **ports[2];
   std::string deviceName[2];
-  bool xrun[2];
+  std::atomic<bool> xrun[2]; // set by the JACK xrun callback, read and cleared by callbackEvent()
   pthread_cond_t condition;
   std::atomic<int> drainCounter; // Tracks callback counts when draining; shared with the JACK process thread
   std::atomic<bool> internalDrain; // Indicates if stop is initiated from callback or not.
