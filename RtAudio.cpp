@@ -8680,12 +8680,21 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   snd_pcm_hw_params_dump( hw_params, out );
 #endif
 
-  // Set the software configuration to fill buffers with zeros and prevent device stopping on xruns.
+  // Set the software configuration to fill buffers with zeros. An output device starts when its buffer is full and stops
+  // when it is empty, otherwise snd_pcm_writei() never returns -EPIPE and underruns go unreported.
+  snd_pcm_uframes_t deviceBufferSize = 0;
+  snd_pcm_hw_params_get_buffer_size( hw_params, &deviceBufferSize );
   snd_pcm_sw_params_t *sw_params = NULL;
   snd_pcm_sw_params_alloca( &sw_params );
   snd_pcm_sw_params_current( phandle, sw_params );
-  snd_pcm_sw_params_set_start_threshold( phandle, sw_params, *bufferSize );
-  snd_pcm_sw_params_set_stop_threshold( phandle, sw_params, ULONG_MAX );
+  if ( mode == OUTPUT ) {
+    snd_pcm_sw_params_set_start_threshold( phandle, sw_params, deviceBufferSize - deviceBufferSize % *bufferSize );
+    snd_pcm_sw_params_set_stop_threshold( phandle, sw_params, deviceBufferSize );
+  }
+  else {
+    snd_pcm_sw_params_set_start_threshold( phandle, sw_params, *bufferSize );
+    snd_pcm_sw_params_set_stop_threshold( phandle, sw_params, ULONG_MAX );
+  }
   snd_pcm_sw_params_set_silence_threshold( phandle, sw_params, 0 );
 
   // The following two settings were suggested by Theo Veenker
@@ -8711,6 +8720,23 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   fprintf(stderr, "\nRtApiAlsa: dump software params after installation:\n\n");
   snd_pcm_sw_params_dump( sw_params, out );
 #endif
+
+  // The duplex callback reads before it writes and the read starts both devices, so
+  // the output starts with an empty buffer and must not stop because of that.
+  if ( stream_.mode == OUTPUT && mode == INPUT ) {
+    snd_pcm_t *outputHandle = ( (AlsaHandle *) stream_.apiHandle )->handles[0];
+    snd_pcm_sw_params_current( outputHandle, sw_params );
+    snd_pcm_sw_params_set_start_threshold( outputHandle, sw_params, *bufferSize );
+    snd_pcm_sw_params_set_stop_threshold( outputHandle, sw_params, ULONG_MAX );
+    result = snd_pcm_sw_params( outputHandle, sw_params );
+    if ( result < 0 ) {
+      snd_pcm_close( phandle );
+      snd_config_update_free_global();
+      errorStream_ << "RtApiAlsa::probeDeviceOpen: error installing software configuration for duplex output, " << snd_strerror( result ) << ".";
+      errorText_ = errorStream_.str();
+      return FAILURE;
+    }
+  }
 
   // Set flags for buffer conversion
   stream_.doConvertBuffer[mode] = false;
