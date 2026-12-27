@@ -3125,9 +3125,14 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   return FAILURE;
 }
 
+// JACK-only: stream_.state is read by the JACK process thread and written by the
+// control thread and the drain thread, so every access goes through these.
+template <typename T> static inline T jackLoadState( const T &s ) { return __atomic_load_n( &s, __ATOMIC_ACQUIRE ); }
+template <typename T> static inline void jackStoreState( T &s, T v ) { __atomic_store_n( &s, v, __ATOMIC_RELEASE ); }
+
 void RtApiJack :: closeStream( void )
 {
-  if ( stream_.state == STREAM_CLOSED ) {
+  if ( jackLoadState( stream_.state ) == STREAM_CLOSED ) {
     errorText_ = "RtApiJack::closeStream(): no open stream to close!";
     error( RTAUDIO_WARNING );
     return;
@@ -3135,7 +3140,7 @@ void RtApiJack :: closeStream( void )
 
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
   if ( handle ) {
-    if ( stream_.state == STREAM_RUNNING )
+    if ( jackLoadState( stream_.state ) == STREAM_RUNNING )
       jack_deactivate( handle->client );
 
     if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
@@ -3178,10 +3183,10 @@ void RtApiJack :: closeStream( void )
 
 RtAudioErrorType RtApiJack :: startStream( void )
 {
-  if ( stream_.state != STREAM_STOPPED ) {
-    if ( stream_.state == STREAM_RUNNING )
+  if ( jackLoadState( stream_.state ) != STREAM_STOPPED ) {
+    if ( jackLoadState( stream_.state ) == STREAM_RUNNING )
       errorText_ = "RtApiJack::startStream(): the stream is already running!";
-    else if ( stream_.state == STREAM_STOPPING || stream_.state == STREAM_CLOSED )
+    else if ( jackLoadState( stream_.state ) == STREAM_STOPPING || jackLoadState( stream_.state ) == STREAM_CLOSED )
       errorText_ = "RtApiJack::startStream(): the stream is stopping or closed!";
     return error( RTAUDIO_WARNING );
   }
@@ -3255,7 +3260,7 @@ RtAudioErrorType RtApiJack :: startStream( void )
     free(ports);
   }
 
-  stream_.state = STREAM_RUNNING;
+  jackStoreState( stream_.state, STREAM_RUNNING );
 
  unlock:
   if ( result == 0 ) return RTAUDIO_NO_ERROR;
@@ -3264,10 +3269,10 @@ RtAudioErrorType RtApiJack :: startStream( void )
 
 RtAudioErrorType  RtApiJack :: stopStream( void )
 {
-  if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
-    if ( stream_.state == STREAM_STOPPED )
+  if ( jackLoadState( stream_.state ) != STREAM_RUNNING && jackLoadState( stream_.state ) != STREAM_STOPPING ) {
+    if ( jackLoadState( stream_.state ) == STREAM_STOPPED )
       errorText_ = "RtApiJack::stopStream(): the stream is already stopped!";
-    else if ( stream_.state == STREAM_CLOSED )
+    else if ( jackLoadState( stream_.state ) == STREAM_CLOSED )
       errorText_ = "RtApiJack::stopStream(): the stream is closed!";
     return error( RTAUDIO_WARNING );
   }
@@ -3300,16 +3305,16 @@ RtAudioErrorType  RtApiJack :: stopStream( void )
   }
 
   jack_deactivate( handle->client );
-  stream_.state = STREAM_STOPPED;
+  jackStoreState( stream_.state, STREAM_STOPPED );
   return RTAUDIO_NO_ERROR;
 }
 
 RtAudioErrorType RtApiJack :: abortStream( void )
 {
-  if ( stream_.state != STREAM_RUNNING ) {
-    if ( stream_.state == STREAM_STOPPED )
+  if ( jackLoadState( stream_.state ) != STREAM_RUNNING ) {
+    if ( jackLoadState( stream_.state ) == STREAM_STOPPED )
       errorText_ = "RtApiJack::abortStream(): the stream is already stopped!";
-    else if ( stream_.state == STREAM_STOPPING || stream_.state == STREAM_CLOSED )
+    else if ( jackLoadState( stream_.state ) == STREAM_STOPPING || jackLoadState( stream_.state ) == STREAM_CLOSED )
       errorText_ = "RtApiJack::abortStream(): the stream is stopping or closed!";
     return error( RTAUDIO_WARNING );
   }
@@ -3348,8 +3353,8 @@ static void *jackStopStream( void *ptr )
 
 bool RtApiJack :: callbackEvent( unsigned long nframes )
 {
-  if ( stream_.state == STREAM_STOPPED || stream_.state == STREAM_STOPPING ) return SUCCESS;
-  if ( stream_.state == STREAM_CLOSED ) {
+  if ( jackLoadState( stream_.state ) == STREAM_STOPPED || jackLoadState( stream_.state ) == STREAM_STOPPING ) return SUCCESS;
+  if ( jackLoadState( stream_.state ) == STREAM_CLOSED ) {
     errorText_ = "RtApiJack::callbackEvent(): the stream is closed ... this shouldn't happen!";
     error( RTAUDIO_WARNING );
     return FAILURE;
@@ -3372,7 +3377,7 @@ bool RtApiJack :: callbackEvent( unsigned long nframes )
       return SUCCESS; // already handled for this stop
 
     if ( handle->internalDrain == true ) {
-      stream_.state = STREAM_STOPPING;
+      jackStoreState( stream_.state, STREAM_STOPPING );
       if ( pthread_create( &threadId, NULL, jackStopStream, info ) == 0 )
         pthread_detach( threadId );
     }
@@ -3397,7 +3402,7 @@ bool RtApiJack :: callbackEvent( unsigned long nframes )
     int cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
                                   stream_.bufferSize, streamTime, status, info->userData );
     if ( cbReturnValue == 2 ) {
-      stream_.state = STREAM_STOPPING;
+      jackStoreState( stream_.state, STREAM_STOPPING );
       // If an external stopStream() started a drain meanwhile, it is
       // waiting; we are aborting, so wake it now.
       if ( handle->drainCounter.exchange( 2 ) != 0 )
